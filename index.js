@@ -6155,6 +6155,7 @@ function buildOverlay() {
         <div class="stcm-errbox" id="stcm_errbox"></div>
         <input type="file" id="stcm_import_file" accept=".json,application/json" hidden>
         <div class="stcm-busy" id="stcm_busy"><i class="fa-solid fa-spinner fa-spin"></i> <span></span></div>
+        <button class="stcm-jump" id="stcm_jump" type="button"></button>
         <div class="stcm-sheet-bg" id="stcm_sheet">
           <div class="stcm-sheet" role="dialog" aria-label="커뮤니티 고르기">
             <button class="stcm-sheet-grip" data-sheet-close title="닫기"></button>
@@ -6260,7 +6261,16 @@ function buildOverlay() {
     // visible feed height, for sticky side panels (Discord channel list) that must fit on screen
     if (window.ResizeObserver) {
         const feedEl = document.getElementById('stcm_feed');
-        new ResizeObserver(() => feedEl.style.setProperty('--stcm-feed-h', `${feedEl.clientHeight}px`)).observe(feedEl);
+        new ResizeObserver(() => { feedEl.style.setProperty('--stcm-feed-h', `${feedEl.clientHeight}px`); queueJumpCheck(); }).observe(feedEl);
+    }
+    // ↓ 최신 댓글: looked at again when the reader scrolls, types, or what is drawn changes
+    {
+        const feedEl = document.getElementById('stcm_feed');
+        feedEl.addEventListener('scroll', queueJumpCheck, { passive: true });
+        feedEl.addEventListener('focusin', queueJumpCheck);
+        feedEl.addEventListener('focusout', queueJumpCheck);
+        if (window.MutationObserver) new MutationObserver(jumpContentChanged).observe(feedEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'open'] });
+        document.getElementById('stcm_jump').addEventListener('click', jumpToLatest);
     }
     document.getElementById('stcm_feed').addEventListener('keydown', (e) => {
         if ((e.key === 'Enter' || e.key === ' ') && e.target.classList?.contains('stcm-psum')) { e.preventDefault(); e.target.click(); }
@@ -6338,6 +6348,94 @@ function buildOverlay() {
             if (isOpen()) applyFold();   // the remembered choice for this screen size
         }, 150);
     });
+}
+
+// ---- ↓ 최신 댓글: a post with a long comment list / thread — one tap down to its newest (last) comment ----
+const COMMENT_KEY = /^\d+\.\d+(\.\d+)?$/;   // data-k of a comment / reply (not the post itself, nor its buttons)
+let jumpFrame = 0;
+// Looked up only when what is drawn changes, so scrolling reads a few positions and nothing more:
+let jumpPosts = null;           // posts on screen (not hidden / filtered out), top to bottom; null: look again
+let jumpLast = new WeakMap();   // post → its last comment on screen (null: none)
+function queueJumpCheck() {
+    if (jumpFrame) return;
+    jumpFrame = requestAnimationFrame(() => { jumpFrame = 0; updateJumpButton(); });
+}
+/** What is drawn changed (a post drawn again, folded, a comment added…): look the posts up again. */
+function jumpContentChanged() {
+    jumpPosts = null;
+    jumpLast = new WeakMap();
+    queueJumpCheck();
+}
+
+/** The post across the line y: by position among the posts on screen (they are stacked top to bottom). */
+function postAt(feedEl, y) {
+    if (!jumpPosts) jumpPosts = [...feedEl.querySelectorAll('article[data-post]')].filter(a => a.getClientRects().length);
+    let lo = 0;
+    let hi = jumpPosts.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const r = jumpPosts[mid].getBoundingClientRect();
+        if (r.top > y) hi = mid - 1;
+        else if (r.bottom <= y) lo = mid + 1;
+        else return jumpPosts[mid];
+    }
+    return null;   // between posts, or above / below them
+}
+
+/** A post's last comment / reply on screen (null: none, e.g. folded). */
+function lastCommentOf(art) {
+    if (jumpLast.has(art)) return jumpLast.get(art);
+    const items = art.querySelectorAll('[data-k]');
+    let last = null;
+    for (let k = items.length - 1; k >= 0 && !last; k--) {
+        if (COMMENT_KEY.test(items[k].dataset.k) && items[k].getClientRects().length) last = items[k];
+    }
+    jumpLast.set(art, last);
+    return last;
+}
+
+/** The post being read (at 30% of the feed's height) and its last comment on screen, when that comment is still well
+ *  below (more than half a screen): null otherwise. A folded / hidden post has no comment on screen. */
+function jumpTarget() {
+    const feedEl = document.getElementById('stcm_feed');
+    if (!feedEl || !isOpen() || view !== 'feed') return null;
+    const active = document.activeElement;
+    if (active && feedEl.contains(active) && active.matches('textarea, input')) return null;   // typing: the corner stays clear
+    const fr = feedEl.getBoundingClientRect();
+    if (fr.height < 80) return null;
+    const y = fr.top + fr.height * 0.3;
+    let art = postAt(feedEl, y);
+    if (art && !art.isConnected) { jumpContentChanged(); art = postAt(feedEl, y); }   // (not noticed yet: look again)
+    let last = art ? lastCommentOf(art) : null;
+    if (last && !last.isConnected) { jumpLast.delete(art); last = lastCommentOf(art); }
+    if (!last) return null;
+    return last.getBoundingClientRect().top - fr.bottom > fr.height * 0.5 ? { feedEl, last } : null;
+}
+
+function updateJumpButton() {
+    const btn = document.getElementById('stcm_jump');
+    if (!btn) return;
+    const on = !!jumpTarget();
+    btn.classList.toggle('show', on);
+    if (!on) return;
+    const platform = getFeed(currentFeedId)?.platform;
+    const what = PLATFORMS[platform]?.chat ? '최신 메시지' : (platform === 'fivech' || platform === 'fourchan' ? '최신 레스' : '최신 댓글');
+    if (btn.dataset.what !== what) {
+        btn.dataset.what = what;
+        btn.innerHTML = `<i class="fa-solid fa-angles-down"></i> ${what}`;
+        btn.title = `이 글의 ${what}(맨 아래)로 가기`;
+    }
+}
+
+function jumpToLatest() {
+    const t = jumpTarget();
+    if (!t) { updateJumpButton(); return; }
+    const { feedEl, last } = t;
+    const fr = feedEl.getBoundingClientRect();
+    const r = last.getBoundingClientRect();
+    // the newest comment near the bottom with the ones before it above it (a very long one: from its start)
+    const gap = Math.max(12, fr.height - r.height - 70);
+    feedEl.scrollTo({ top: feedEl.scrollTop + (r.top - fr.top) - gap, behavior: 'smooth' });
 }
 
 function readIdentity(root) {

@@ -1449,3 +1449,27 @@ dialog#stcm_overlay { overscroll-behavior: contain; touch-action: manipulation; 
 
 /* warnings in the settings (data that can be lost) */
 .stcm-help.stcm-warn, .stcm-settings-view .stcm-help.stcm-warn { opacity: 1; color: #d9822b; }
+
+/* ↓ 최신 댓글: shown while the post being read has a long comment list below */
+.stcm-jump {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: rgba(20, 20, 24, 0.88);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    cursor: pointer;
+    z-index: 5;
+    white-space: nowrap;
+}
+.stcm-jump.show { display: inline-flex; }
+.stcm-jump:hover { background: rgba(20, 20, 24, 0.97); }
+#stcm_overlay.busy .stcm-jump { bottom: 60px; }   /* above the "불러오는 중…" pill */
