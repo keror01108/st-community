@@ -6170,7 +6170,17 @@ function buildOverlay() {
     document.body.insertAdjacentHTML('beforeend', html);
 
     const ov = document.getElementById('stcm_overlay');
-    ov.addEventListener('click', (e) => { if (e.target === ov) closePanel(); });
+    // a click outside the panel closes it — only when pressed and let go outside: a text selection dragged from inside
+    // and let go outside also "clicks" the backdrop (the browser gives it to the parent the press and the release share)
+    let pressedOutside = false;
+    let releasedOutside = false;
+    ov.addEventListener('pointerdown', (e) => { pressedOutside = e.target === ov; });
+    ov.addEventListener('pointerup', (e) => { releasedOutside = e.target === ov; });
+    ov.addEventListener('click', (e) => {
+        const outside = e.target === ov && pressedOutside && releasedOutside;
+        pressedOutside = releasedOutside = false;
+        if (outside) closePanel();
+    });
     // Esc on a modal <dialog> fires "cancel"; our keydown handler decides what Esc does
     ov.addEventListener('cancel', (e) => e.preventDefault());
     document.getElementById('stcm_btn_close').addEventListener('click', closePanel);
