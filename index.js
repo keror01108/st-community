@@ -60,6 +60,7 @@ const defaultSettings = Object.freeze({
     pinDepth: 4,
     extraMeta: '',               // 추가 지시 for 작품 반응 모드 (every generation in that mode)
     extraWorld: '',              // 추가 지시 for 세계관 속 모드
+    excludeContent: '',          // 넣지 않을 것: reactions / words / elements never to write (every mode, every chat)
     defaultMode: 'meta',         // meta | world
     defaultPlatform: 'naver',
     prompts: {},                 // user overrides of DEFAULT_PROMPTS
@@ -201,6 +202,8 @@ Output ONLY a JSON object, no code fences: {"title": "post title, or empty when 
     meta_positive: `STRICT — NO NEGATIVE REACTIONS: every post and comment about the work is positive or neutral. No dislike, criticism or complaints (about the plot, pacing, characters, writing, art or the author), no hate, mockery or sarcastic jabs at the work or its characters, no "I'm dropping this", no flame wars or fans attacking each other. This overrides every other instruction in this request — the task, the platform style, topics and extra instructions — that asks for dissent, critical voices, complaints or arguments, including the community's usual harsh or trolling tone. Keep the variety with other feelings: excitement, screaming, theories and predictions, character analysis, favorite lines, shipping, jokes and memes, questions, fan art and fanfic talk, worry or sadness FOR a character, impatience for the next update. Friendly, good-natured differences of opinion about predictions or ships are fine.`,
     only_char: `STRICT — ONLY {{char}}: posts and comments may mention and discuss {{char}} (what {{char}} did, said or seems like), but must not mention, name, describe, quote, impersonate or allude to {{user}} or any other character or person from the story or the world information — not by name, nickname, title, appearance, role or pronoun — and none of them posts or comments. Where the story involves {{user}} or others, talk about {{char}} alone and leave the other people out completely. This overrides every other instruction in this request that asks for anyone else.`,
     only_user: `STRICT — ONLY {{user}}: posts and comments may mention and discuss {{user}} (what {{user}} did, said or seems like), but must not mention, name, describe, quote, impersonate or allude to {{char}} or any other character or person from the story or the world information — not by name, nickname, title, appearance, role or pronoun — and none of them posts or comments. Where the story involves {{char}} or others, talk about {{user}} alone and leave the other people out completely. This overrides every other instruction in this request that asks for anyone else.`,
+    exclude_content: `NEVER include any of the following anywhere in what you write — posts, titles, comments, replies, messages, nicknames, hashtags, photo / video descriptions — not even partly, reworded, abbreviated, misspelled on purpose, censored with symbols, or hinted at. Where a reaction would call for one of them, write it differently instead. This overrides every other instruction in this request. The list was written by the player (it may be in any language, separated by commas or new lines; follow its intent):
+{{items}}`,
     no_mention: `STRICT — NO STORY PEOPLE: do not mention, name, describe, quote, impersonate or allude to {{char}}, {{user}}, or any other character or person from the story or the world information — not by name, nickname, title, appearance, role or pronoun — and none of them posts or comments. No post or comment is about them or about what they did. This overrides every other instruction in this request that asks for them. Instead write ordinary community content for this platform, mode and topic: in the reader mode, talk about the work only in general terms without its characters (updates, pacing, art or writing style, the fandom, unrelated chatter); in the in-world mode, everyday life, the setting, places, trends and happenings that involve no story characters.`,
     npc_off: `Named side characters (NPCs) from the story — anyone who appears in the story or the world information besides {{char}} and {{user}} — do NOT post or comment themselves. Every poster is an ordinary member with no name in the story; story characters may only be mentioned, rumored about or described by others.`,
     community_space: `COMMUNITY SPACE (made by the user): this happens in "{{space}}" on {{platform}}. About it: {{about}}
@@ -305,6 +308,7 @@ const PROMPT_LABELS = {
     only_char: '언급 범위: 캐릭터만',
     only_user: '언급 범위: 유저만',
     no_mention: '언급 범위: 아무도 언급 안 함 (인물 언급 금지)',
+    exclude_content: '넣지 않을 것 (설정에 적은 목록이 있을 때, {{items}}=그 목록)',
     inject_authored: '본편 반영: 캐릭터/유저가 쓴 글',
     inject_world: '본편 반영: 세계관 속 글',
     inject_meta: '본편 반영: 독자 반응',
@@ -2008,8 +2012,15 @@ function commonBlocks(mode, platformId, lang = resolvedLanguage(), spaceId = cur
         style: fillTpl(getPrompt(`guide_${platformId}`), vars) + (scene ? `\n\n${scene}` : ''),
         language: languageInstruction(platformId, lang),
         extra: String((mode === 'world' ? getSettings().extraWorld : getSettings().extraMeta) ?? '').trim(),   // 추가 지시 of this mode
+        exclude: excludeBlock(vars),   // 넣지 않을 것 (every mode)
         vars,
     };
+}
+
+/** 넣지 않을 것: the player's list of reactions / words / elements no generated text may contain ('' when empty). */
+function excludeBlock(vars = {}) {
+    const items = String(getSettings().excludeContent ?? '').trim();   // no length limit: the whole list is sent
+    return items ? `<excluded_content>\n${fillTpl(getPrompt('exclude_content'), { ...vars, items })}\n</excluded_content>` : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -2160,6 +2171,7 @@ async function buildPostsPrompt({ mode, platformId, topic, avoidFeed, background
         getSettings().crossRef ? buildCrossRefBlock(platformId, mode) : '',
         topic ? `<user_request>\nThe user asked to focus on the following (it may be written in any language; follow its intent):\n${topic}\n</user_request>` : '',
         b.extra ? `<extra_instructions>\n${b.extra}\n</extra_instructions>` : '',
+        b.exclude,
         getPrompt('format_posts'),
     ].filter(Boolean).join('\n\n');
 
@@ -2309,6 +2321,7 @@ async function buildContinuePrompt({ feed, postIdx, count, playerJustPosted }) {
             : `<continue>\n${fillTpl(getPrompt('continue'), { ...b.vars, count })}\n</continue>`,
         `<language>\n${b.language}\n</language>`,
         b.extra ? `<extra_instructions>\n${b.extra}\n</extra_instructions>` : '',
+        b.exclude,
         getPrompt('format_comments'),
         statsOn(feed, post) ? fillTpl(getPrompt('stats_update'), b.vars) : '',
     ].filter(Boolean).join('\n\n');
@@ -3104,6 +3117,7 @@ async function generateNextThread(feedId, postIdx, { background = false } = {}) 
             `<continue>\n${fillTpl(getPrompt('thread_next'), { ...b.vars, count, part, cap: threadCap(feed.platform) })}\n</continue>`,
             `<language>\n${b.language}\n</language>`,
             b.extra ? `<extra_instructions>\n${b.extra}\n</extra_instructions>` : '',
+            b.exclude,
             getPrompt('format_posts'),
         ].filter(Boolean).join('\n\n');
         const raw = await callModel(b.system, user, signal);
@@ -3310,6 +3324,7 @@ async function aiNick({ platformId, identity, text, langName }) {
         `Poster: ${describeAuthor({ ...identity, nick: '' }, platformId)}`,
         text ? `What they are posting: ${truncate(text, 500)}` : '',
         `Make ONE display name / username that this person would plausibly use on this community, matching their personality and the community's naming culture, written the way ${lang}-speaking users of it would. Do not use their real name. ${platformId === 'blind' ? 'On Blind the display name is the workplace (company / organization type) and the handle is a short random code.' : ''}`,
+        excludeBlock(baseVars(platformId)),   // 넣지 않을 것 counts for the name too ('' when empty)
         'JSON: {"nickname": "...", "handle": "username/@id if the community shows one, else empty"}',
     ].filter(Boolean).join('\n');
     try {
@@ -3913,6 +3928,7 @@ async function aiWrite({ kind, mode, platformId, identity, instruction, draft, f
         if (instruction?.trim()) parts.push(`<user_request>\nThe player's instruction for this text (it may be written in any language; follow its intent):\n${instruction.trim()}\n</user_request>`);
         parts.push(`<language>\n${playerLanguage(platformId, feed && feed.platform === platformId ? feedLang(feed) : resolvedLanguage())}\n</language>`);
         if (b.extra) parts.push(`<extra_instructions>\n${b.extra}\n</extra_instructions>`);
+        if (b.exclude) parts.push(b.exclude);
         if (photo) {
             // only the picture: what this author's photo / screenshot shows
             const res = !!PLATFORMS[platformId]?.res;
@@ -9292,7 +9308,7 @@ function addSettingsPanel() {
           <label class="checkbox_label"><input id="stcm_set_wi" type="checkbox"><span>새 채팅에서 월드 인포 자동 참고 <small>(채팅별 선택은 커뮤니티 창의 📚 버튼)</small></span></label>
           <label>월드 인포 최대 글자 수 <input id="stcm_set_wimax" type="number" min="1000" max="100000" step="1000" class="text_pole"></label>
           <label class="checkbox_label"><input id="stcm_set_extmem" type="checkbox"><span>장기기억·요약 확장 내용 포함 <small>(Memoria, 코끼리를 생각하지마, VectFox, 요약, 벡터 저장소 등이 본 채팅에 넣는 기억)</small></span></label>
-          <label>기억 최대 글자 수 <input id="stcm_set_extmemmax" type="number" min="500" max="50000" step="500" class="text_pole"></label>
+          <label>기억 최대 글자 수 <input id="stcm_set_extmemmax" type="number" min="500" step="500" class="text_pole"></label>
           <div class="stcm-extmem">
             <div class="stcm-prompt-row"><small>읽을 항목 <span class="stcm-help">(기억·요약으로 보이는 건 자동으로 켜져요)</span></small><div class="menu_button" id="stcm_set_extmem_refresh"><i class="fa-solid fa-rotate"></i> 새로고침</div></div>
             <div id="stcm_set_extmem_list"></div>
@@ -9367,6 +9383,8 @@ function addSettingsPanel() {
           <textarea id="stcm_set_extra_meta" class="text_pole" rows="3"></textarea>
           <label>추가 지시 · 세계관 속 모드 <small>(세계관 속 모드의 모든 생성에 붙어요. 아무 언어나 OK)</small></label>
           <textarea id="stcm_set_extra_world" class="text_pole" rows="3"></textarea>
+          <label>넣지 않을 것 <small>(커뮤니티 글·댓글·답글을 만들 때 넣지 않을 반응·단어·요소·발언. 쉼표나 줄바꿈으로 구분, 아무 언어나 OK. 모든 커뮤니티·두 모드에 적용되고, 채팅이나 캐릭터를 바꿔도 그대로예요)</small></label>
+          <textarea id="stcm_set_exclude" class="text_pole" rows="3" placeholder="예: 혐오 표현, 욕설, 특정 커플링 언급"></textarea>
             </div>
           </details>
           <details class="stcm-sec" data-sec="prompt">
@@ -9457,6 +9475,9 @@ function addSettingsPanel() {
             if (['language', 'translateTo', 'customLanguage', 'customTranslate'].includes(key)) syncLanguageSelectors();
         };
         el.addEventListener(el.tagName === 'SELECT' || type === 'checked' ? 'change' : 'input', handler);
+        // a number past the box's range is saved as its nearest limit (an empty box keeps the old value):
+        // once typing is done the box shows what was really saved, not a number that isn't used
+        if (el.type === 'number') el.addEventListener('change', () => { el.value = s[key]; });
     };
     bind('stcm_set_language', 'language');
     bind('stcm_set_custom_lang', 'customLanguage');
@@ -9548,6 +9569,7 @@ function addSettingsPanel() {
     bind('stcm_set_pf', 'defaultPlatform');
     bind('stcm_set_extra_meta', 'extraMeta');
     bind('stcm_set_extra_world', 'extraWorld');
+    bind('stcm_set_exclude', 'excludeContent');
     bind('stcm_set_topicscope', 'topicScope');
     bind('stcm_set_topicmix', 'topicMix');
     for (const id of ['stcm_set_topicscope', 'stcm_set_topicmix']) {
