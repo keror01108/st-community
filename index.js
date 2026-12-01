@@ -2758,6 +2758,55 @@ async function translateFeed(feedId) {
     if (failed) throw failed;
 }
 
+/** Your own post / comment / DM message (typed or written with AI로 쓰기): no generation brings its translation along
+ *  ("번역 함께 생성"), and the automatic pass runs only after a generation — so with automatic translation it is
+ *  translated by itself once it is posted (after the reactions, in the translation line: never sent twice). */
+function translateMine(feedId, post, items, chatId = ctx().getCurrentChatId?.()) {
+    if (!resolvedTranslation() || getSettings().translateWhen === 'manual') return;
+    const mark = (t, on) => { const set = t.field === 'title' ? trTriedTitle : t.field === 'desc' ? trTriedImage : trTried; if (on) set.add(t.o); else set.delete(t.o); };
+    trChain = trChain.then(async () => {
+        // the post's 번역 button is translating it right now: after that, only what it left
+        for (let n = 0; n < 5 && trRuns.has(post); n++) await trRuns.get(post);
+        // looked at when it runs, not when it was queued: the settings, and what is still there
+        const target = resolvedTranslation();
+        if (!target || getSettings().translateWhen === 'manual') return;
+        const idx = getFeed(feedId)?.data.posts.indexOf(post) ?? -1;
+        if (idx < 0 || ctx().getCurrentChatId?.() !== chatId || trBusy.has(post)) return;
+        const still = (o) => o === post || post.comments.includes(o) || post.comments.some(c => c.replies.includes(o));
+        const todo = [];
+        for (const o of items.filter(still)) {
+            if (o === post && String(o.title ?? '').trim() && !o.title_tr && !trTriedTitle.has(o)) todo.push({ o, postIdx: idx, field: 'title' });
+            for (const m of postMedia(o)) if (String(m.desc ?? '').trim() && !m.desc_tr && !trTriedImage.has(m)) todo.push({ o: m, postIdx: idx, field: 'desc' });
+            if (String(o.body ?? '').trim() && !o.body_tr && !o.body_ko && !trTried.has(o)) todo.push({ o, postIdx: idx, field: 'body' });
+        }
+        if (!todo.length) return;
+        trBusy.add(post);
+        let touched = new Set();
+        let failed = null;
+        try {   // from here on the mark is always cleared, even if drawing fails
+            updatePost(feedId, idx);   // shows "번역 중…"
+            ({ touched } = await translateItems(feedId, todo, { target, ...trConnection(), mark, chatId }));
+        } catch (e) {
+            touched = e.touched ?? new Set();   // what was translated before it failed is kept
+            failed = e;
+        } finally {
+            trBusy.delete(post);
+        }
+        if (ctx().getCurrentChatId?.() !== chatId) return;   // chat switched meanwhile: nothing saved into the new one
+        if (touched.size) await saveChatStore();
+        const at = getFeed(feedId)?.data.posts.indexOf(post) ?? -1;
+        if (at >= 0) {
+            // the 번역 button appears with the first translation of a board
+            if (touched.size && isOpen() && view === 'feed' && currentFeedId === feedId && !document.getElementById('stcm_tr_toggle')) showFeed(feedId, { keepScroll: true });
+            else updatePost(feedId, at);
+        }
+        if (failed) throw failed;
+    }).catch((e) => {
+        console.warn(`[${MODULE}] translation failed`, e);
+        toastr.error(`번역 실패: ${esc(truncate(String(e?.message ?? e), 300))}`, '커뮤니티');
+    });
+}
+
 // ---------------------------------------------------------------------------
 // One post: 번역 / 원문 toggle, 재번역, 번역 수정
 // ---------------------------------------------------------------------------
@@ -2765,6 +2814,7 @@ async function translateFeed(feedId) {
 const trView = new WeakMap();        // post → true (translation) / false (original); unset = the 번역 bar button
 let itemPost = new WeakMap();      // post / comment object → its post (rebuilt on every render)
 const trBusy = new WeakSet();      // posts being translated now
+const trRuns = new WeakMap();      // post → its 번역 button's translation running now (a Promise, settles when done)
 
 function indexItems(feed) {
     itemPost = new WeakMap();
@@ -2805,9 +2855,11 @@ async function translatePost(feedId, idx, { force = false } = {}) {
     const todo = postTrItems(post, idx, force);
     if (!todo.length) { trView.set(post, true); updatePost(feedId, idx); return; }
     trBusy.add(post);
-    updatePost(feedId, idx);   // shows "번역 중…"
+    let finished;
+    trRuns.set(post, new Promise((resolve) => { finished = resolve; }));   // your own new comment's translation waits for it
     const chatId = ctx().getCurrentChatId?.();
-    try {
+    try {   // from here on the marks are always cleared, even if drawing fails
+        updatePost(feedId, idx);   // shows "번역 중…"
         const { touched, changed } = await translateItems(feedId, todo, { target: trTarget(), ...trConnection(), chatId });
         if (ctx().getCurrentChatId?.() !== chatId) return;   // chat switched meanwhile
         if (touched.size) await saveChatStore();
@@ -2819,6 +2871,8 @@ async function translatePost(feedId, idx, { force = false } = {}) {
         toastr.error(`번역 실패: ${esc(truncate(String(e?.message ?? e), 300))}`, '커뮤니티');
     } finally {
         trBusy.delete(post);
+        trRuns.delete(post);
+        finished();
         const at = getFeed(feedId)?.data.posts.indexOf(post);
         if (at >= 0) updatePost(feedId, at);
     }
@@ -3374,6 +3428,7 @@ async function submitPlayerPostNow({ title, body, identity, react, board, catego
     const at = feed.data.posts.indexOf(post);   // a post above may have been deleted during the wait
     showFeed(feed.id, { scrollToPost: at });
     if (react) await generateMoreComments(feed.id, at, { playerJustPosted: true });
+    translateMine(feed.id, post, [post], start.chatId);
 }
 
 /** Boards that number anonymous commenters per post (익명1, 익명2… / 깡1, 깡2…). op: what the post's own writer shows as. */
@@ -3624,12 +3679,14 @@ async function submitPlayerCommentNow({ feedId, postIdx, replyTo, body, identity
     item.at = msgNow();
     setIdentity(identity);
     const ri = replyTarget ? post.comments.indexOf(replyTarget) : -1;   // -1: deleted meanwhile → a plain comment
+    let placed = item;
     if (ri >= 0 && !PLATFORMS[feed.platform]?.flat) {
         post.comments[ri].replies.push(item);
     } else {
         const c = { ...item, replies: [] };
         if (PLATFORMS[feed.platform]?.chat && ri >= 0) c.ref = ri;
         post.comments.push(c);
+        placed = c;
     }
     composer = null;
     dropUnposted(start.chatId, draftId);   // a kept comment that is now posted
@@ -3639,6 +3696,7 @@ async function submitPlayerCommentNow({ feedId, postIdx, replyTo, body, identity
     updatePost(feed.id, postIdx);
     if (isPinned(feed.id, postIdx)) refreshInjection();
     if (react) await generateMoreComments(feed.id, postIdx, { playerJustPosted: true });
+    translateMine(feed.id, post, [placed], start.chatId);
 }
 
 async function deleteItem(feedId, postIdx, ci, ri) {
@@ -5680,7 +5738,8 @@ async function createDm(box) {
         author: '', handle: '', title: dmSideName(partner), body: '', body_tr: '', time: '', likes: 0, views: 0, shares: 0, tags: [],
         comments: [],
     };
-    if (body) post.comments.push({ ...playerItem(feed.platform, { ...me, body }, feedLang(feed)), replies: [], at: msgNow() });
+    const first = body ? { ...playerItem(feed.platform, { ...me, body }, feedLang(feed)), replies: [], at: msgNow() } : null;
+    if (first) post.comments.push(first);
     post.at = msgNow();
     feed.data.posts.push(post);   // in this chat's list before any wait
     const idx = feed.data.posts.length - 1;
@@ -5695,6 +5754,7 @@ async function createDm(box) {
     }
     showFeed(feed.id, { keepScroll: true });
     if (react) await generateMoreComments(feed.id, idx, { playerJustPosted: !!body });
+    if (first) translateMine(feed.id, post, [first], chatAt);
 }
 
 function openDsPane(feedId, idx) {
