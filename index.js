@@ -48,6 +48,8 @@ const defaultSettings = Object.freeze({
     excludeSkipNarrator: true,   // also skip narrator / system notes (/sys)
     includeWorldInfo: true,      // default WI mode for new chats: true → auto, false → off
     wiMaxChars: 12000,
+    wiBudgetMode: 'st',          // 자동 월드 인포 예산: 'st' = SillyTavern's own budget, 'custom' = wiBudgetTokens, 'none' = no limit
+    wiBudgetTokens: 10000,
     autoEnabled: false,          // new posts / threads every N AI replies
     autoEvery: 5,
     autoReplyEnabled: false,     // new comments / reses on watched posts every N AI replies
@@ -1947,7 +1949,7 @@ async function buildContextBlock() {
         try {
             const f = c.getCharacterCardFields?.() ?? {};
             const chatForWI = recent.map(m => `${m.name}: ${m.text}`).reverse();
-            const wi = await c.getWorldInfoPrompt(chatForWI, c.maxContext || 8192, true, {
+            const wi = await c.getWorldInfoPrompt(chatForWI, await wiScanContextSize(c), true, {
                 personaDescription: f.persona ?? '',
                 characterDescription: f.description ?? '',
                 characterPersonality: f.personality ?? '',
@@ -1984,6 +1986,29 @@ async function buildContextBlock() {
     parts.push(`[Story so far — most recent messages, oldest first]\n${log || '(no messages yet)'}`);
 
     return parts.join('\n\n');
+}
+
+// 자동 월드 인포 예산. SillyTavern turns the context size it is given into the activation budget
+// (its "budget %" of that size, then its own budget cap when one is set there), so the size handed over is
+// the one that gives the budget picked in the settings. SillyTavern's own settings are not touched.
+let stWorldInfoModule = null;   // null: not tried yet, false: couldn't be loaded
+async function stWorldInfoBudgetPercent() {
+    if (stWorldInfoModule === null) {
+        try { stWorldInfoModule = await import('../../../world-info.js'); } catch { stWorldInfoModule = false; }
+    }
+    const fromModule = Number(stWorldInfoModule ? stWorldInfoModule.getWorldInfoSettings?.()?.world_info_budget : NaN);
+    if (fromModule > 0) return fromModule;
+    const fromPanel = Number(document.getElementById('world_info_budget')?.value);   // SillyTavern's world info panel
+    return fromPanel > 0 ? fromPanel : 25;   // 25 = SillyTavern's default
+}
+
+async function wiScanContextSize(c) {
+    const s = getSettings();
+    const base = c.maxContext || 8192;
+    if (s.wiBudgetMode === 'none') return 1e12;   // a budget no lorebook reaches
+    if (s.wiBudgetMode !== 'custom') return base;
+    const want = Math.max(1, Math.floor(Number(s.wiBudgetTokens) || 1));
+    return Math.ceil(want * 100 / await stWorldInfoBudgetPercent());
 }
 
 /** Every entry the world info scan activated, whatever its position. worldInfoString has only the ones placed
@@ -9328,7 +9353,14 @@ function addSettingsPanel() {
           <textarea id="stcm_set_excludetags" class="text_pole" rows="3"></textarea>
           <label class="checkbox_label"><input id="stcm_set_skipnarr" type="checkbox"><span>내레이터·시스템 메모(/sys)도 읽지 않기</span></label>
           <label class="checkbox_label"><input id="stcm_set_wi" type="checkbox"><span>새 채팅에서 월드 인포 자동 참고 <small>(채팅별 선택은 커뮤니티 창의 📚 버튼)</small></span></label>
-          <label>월드 인포 최대 글자 수 <input id="stcm_set_wimax" type="number" min="1000" max="100000" step="1000" class="text_pole"></label>
+          <label>월드 인포 최대 글자 수 <input id="stcm_set_wimax" type="number" min="1000" step="1000" class="text_pole"></label>
+          <label>자동 월드 인포 예산 <small>(자동 참고에서 켜질 항목을 고를 때의 한도. 실리태번 설정은 바뀌지 않아요)</small>
+            <select id="stcm_set_wibudget" class="text_pole">
+              <option value="st">실리태번 설정 따르기</option>
+              <option value="custom">직접 정하기 (토큰)</option>
+              <option value="none">제한 없음</option>
+            </select></label>
+          <label id="stcm_set_wibudget_row">예산 토큰 수 <input id="stcm_set_wibudget_tokens" type="number" min="1" step="1000" class="text_pole"></label>
           <label class="checkbox_label"><input id="stcm_set_extmem" type="checkbox"><span>장기기억·요약 확장 내용 포함 <small>(Memoria, 코끼리를 생각하지마, VectFox, 요약, 벡터 저장소 등이 본 채팅에 넣는 기억)</small></span></label>
           <label>기억 최대 글자 수 <input id="stcm_set_extmemmax" type="number" min="500" step="500" class="text_pole"></label>
           <div class="stcm-extmem">
@@ -9538,6 +9570,14 @@ function addSettingsPanel() {
     document.querySelector('#stcm_settings .inline-drawer-toggle')?.addEventListener('click', () => setTimeout(renderExtMemoryList, 50));
     renderExtMemoryList();
     bind('stcm_set_wimax', 'wiMaxChars');
+    bind('stcm_set_wibudget', 'wiBudgetMode');
+    bind('stcm_set_wibudget_tokens', 'wiBudgetTokens');
+    {
+        const mode = document.getElementById('stcm_set_wibudget');
+        const syncBudgetRow = () => document.getElementById('stcm_set_wibudget_row')?.classList.toggle('stcm-hide', mode?.value !== 'custom');
+        mode?.addEventListener('change', syncBudgetRow);
+        syncBudgetRow();
+    }
     bind('stcm_set_auto', 'autoEnabled', 'checked');
     bind('stcm_set_every', 'autoEvery');
     bind('stcm_set_autopf', 'autoPlatform');
