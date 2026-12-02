@@ -1956,7 +1956,7 @@ async function buildContextBlock() {
                 creatorNotes: f.creatorNotes ?? '',
                 trigger: 'quiet',
             });
-            const wiText = stripMarkup(wi?.worldInfoString ?? '');
+            const wiText = stripMarkup(activatedWorldInfoText(wi));
             if (wiText) wiParts.push(wiText);
         } catch (e) {
             console.warn(`[${MODULE}] world info scan failed`, e);
@@ -1984,6 +1984,27 @@ async function buildContextBlock() {
     parts.push(`[Story so far — most recent messages, oldest first]\n${log || '(no messages yet)'}`);
 
     return parts.join('\n\n');
+}
+
+/** Every entry the world info scan activated, whatever its position. worldInfoString has only the ones placed
+ *  before / after the character card; entries set around the author's note, at a chat depth, around the
+ *  example messages or in a named outlet come back in their own fields. */
+function activatedWorldInfoText(wi) {
+    if (!wi) return '';
+    const str = x => (typeof x === 'string' ? x : '');
+    const head = (typeof wi.worldInfoBefore === 'string' || typeof wi.worldInfoAfter === 'string')
+        ? [str(wi.worldInfoBefore), str(wi.worldInfoAfter)]
+        : [str(wi.worldInfoString)];
+    const list = x => (Array.isArray(x) ? x : []);
+    const parts = [
+        ...head,
+        ...list(wi.anBefore).map(str),
+        ...list(wi.anAfter).map(str),
+        ...list(wi.worldInfoDepth).flatMap(d => list(d?.entries).map(str)),
+        ...list(wi.worldInfoExamples).map(e => str(e?.content)),
+        ...Object.values(wi.outletEntries && typeof wi.outletEntries === 'object' ? wi.outletEntries : {}).flatMap(o => list(o).map(str)),
+    ];
+    return parts.filter(t => t.trim()).join('\n');
 }
 
 /** Whether named side characters of the story post themselves (world mode only: readers are outside the story). */
@@ -8556,8 +8577,9 @@ async function callCustomApi(api, system, user, signal, extra = {}, tail = null)
         stream: false,
         ...extra,
     };
-    if (api.kind === 'claude') body.use_sysprompt = true;
-    if (api.kind === 'google' || api.kind === 'vertex') body.use_makersuite_sysprompt = true;
+    // Claude, Gemini and Vertex take the system prompt as a real system instruction only with this flag
+    // (SillyTavern 1.15+ reads use_sysprompt for all three; use_makersuite_sysprompt is the old Gemini name it no longer reads)
+    if (api.kind === 'claude' || api.kind === 'google' || api.kind === 'vertex') body.use_sysprompt = true;
     if (api.kind === 'vertex') {
         body.vertexai_auth_mode = api.vxMode === 'full' ? 'full' : 'express';
         body.vertexai_region = api.vxRegion || 'us-central1';
